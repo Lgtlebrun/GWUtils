@@ -20,7 +20,7 @@ def plot_event(
     """Plot the skymap of `event`, with optional 90% credible-region overlays.
 
     Thin wrapper around `GWEvent.plot_event` (which takes the extra keywords
-    `ax`, `skymap`, `markers`, `title`, `show`, passed through `kwargs`).
+    `ax`, `skymap`, `markers`, `title`, `show`, `footprint`, passed through `kwargs`).
     """
     return event.plot_event(
         figPath=figPath,

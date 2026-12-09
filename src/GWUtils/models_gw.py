@@ -23,6 +23,7 @@ import matplotlib.pyplot as plt
 import ligo.skymap.plot
 from astropy.visualization.wcsaxes import SphericalCircle
 from astropy.coordinates import SkyCoord
+from astropy.table import Table
 import pandas as pd
 from mocpy import MOC
 from contextlib import contextmanager
@@ -31,6 +32,8 @@ from contextlib import contextmanager
 # filtered/dead network they hang indefinitely instead of raising a fast
 # ConnectionError. Bound them so the offline-cache fallback actually kicks in.
 NETWORK_TIMEOUT_SECONDS = 10
+
+FULL_SKY_DEG2 = 4 * 180**2 / np.pi
 
 
 @contextmanager
@@ -628,6 +631,64 @@ class GWEvent(BaseModel):
             "radius_deg": np.rad2deg(radius_max),
         }
 
+    def _skymap_cells(self) -> tuple[np.ndarray, np.ndarray, int]:
+        """The sky map as HEALPix cells: (NUNIQ index, probability of each cell, HEALPix order)."""
+        skymap, _ = self.load_skymap()
+        nside = ah.npix_to_nside(len(skymap))
+        level = ah.nside_to_level(nside)
+        ipix_nest = hp.ring2nest(nside, np.arange(len(skymap)))
+        uniq = ah.level_ipix_to_uniq(level, ipix_nest)
+        return uniq.astype(np.uint64), skymap.astype(np.float64), level
+
+    def credible_moc(self, percentile: float = 90) -> MOC:
+        """The credible region of the sky map as a MOC, at the sky map's resolution.
+
+        The region is the set of most probable pixels that together hold `percentile`% of the probability.
+
+        Parameters
+        ----------
+        percentile : float
+            Credible level in percent (90 for the 90% credible region).
+
+        Returns
+        -------
+        mocpy.MOC
+        """
+        uniq, prob, level = self._skymap_cells()
+        return MOC.from_valued_healpix_cells(uniq, prob, max_depth=level, cumul_to=percentile / 100.0)
+
+    def footprint_coverage(self, footprint: MOC, percentile: float = 90) -> dict:
+        """How much of the event's localisation lies inside a survey footprint.
+
+        Parameters
+        ----------
+        footprint : mocpy.MOC
+            The survey footprint (see `GWUtils.footprint.load_footprint`).
+        percentile : float
+            Credible level in percent of the credible region compared with the footprint.
+
+        Returns
+        -------
+        dict
+            ``prob_in_footprint``: share of the sky-map probability inside the footprint, 0 to 1 (a pixel cut by
+            the footprint's edge counts with the share of its area inside);
+            ``credible_area_deg2``: area of the `percentile`% credible region (deg2);
+            ``credible_area_in_footprint_deg2``: area of that region inside the footprint (deg2);
+            ``credible_area_fraction_in_footprint``: the second area divided by the first.
+        """
+        uniq, prob, level = self._skymap_cells()
+        pixel_area = ah.nside_to_pixel_area(ah.level_to_nside(level)).to_value(u.sr)
+        prob_in = footprint.probability_in_multiordermap(Table({"UNIQ": uniq, "PROBDENSITY": prob / pixel_area}))
+        region = MOC.from_valued_healpix_cells(uniq, prob, max_depth=level, cumul_to=percentile / 100.0)
+        area = region.sky_fraction * FULL_SKY_DEG2
+        area_in = region.intersection(footprint).sky_fraction * FULL_SKY_DEG2
+        return {
+            "prob_in_footprint": prob_in,
+            "credible_area_deg2": area,
+            "credible_area_in_footprint_deg2": area_in,
+            "credible_area_fraction_in_footprint": area_in / area,
+        }
+
     def _credible_moc(self, percentile: float, n_vertices: int) -> tuple[MOC, int]:
         """Build the exact credible-region MOC, then coarsen it just enough
         for its boundary to have at most `n_vertices` vertices in total.
@@ -637,19 +698,8 @@ class GWEvent(BaseModel):
         returned region is always a superset of the true credible area,
         never an underestimate, no matter how small `n_vertices` is.
         """
-        skymap, _ = self.load_skymap()
-        nside = ah.npix_to_nside(len(skymap))
-        level = ah.nside_to_level(nside)
-
-        ipix_nest = hp.ring2nest(nside, np.arange(len(skymap)))
-        uniq = ah.level_ipix_to_uniq(level, ipix_nest)
-
-        moc = MOC.from_valued_healpix_cells(
-            uniq.astype(np.uint64),
-            skymap.astype(np.float64),
-            max_depth=level,
-            cumul_to=percentile / 100.0,
-        )
+        moc = self.credible_moc(percentile)
+        level = moc.max_order
 
         for order in range(level, -1, -1):
             n_boundary = sum(len(c) for c in moc.get_boundaries(order=order))
@@ -728,6 +778,7 @@ class GWEvent(BaseModel):
         title: Optional[str] = None,
         show: bool = True,
         legend_kwargs: Optional[dict] = None,
+        footprint: Optional[MOC] = None,
     ):
         """Plot the skymap, with optional 90% credible-region overlays.
 
@@ -742,7 +793,8 @@ class GWEvent(BaseModel):
         drawn as points (extra keys are passed to `ax.plot`, e.g. color,
         marker). `title` overrides the default title; `show=False` does not
         call plt.show(). `legend_kwargs` are the keywords of `ax.legend` (default
-        {"loc": "lower right"}).
+        {"loc": "lower right"}). `footprint` (a mocpy MOC, e.g. a survey from
+        `GWUtils.footprint.load_footprint`) is drawn as its outline.
         """
         if ax is None:
             fig = plt.figure(figsize=(9, 4), dpi=100)
@@ -800,6 +852,13 @@ class GWEvent(BaseModel):
                 ra, dec = ra + (ra[0],), dec + (dec[0],)  # close the polygon
                 label = f"{roi['percentile']:.0f}% MOC" if i == 0 else None
                 ax.plot(ra, dec, label=label, **kwargs)
+            has_legend = True
+        if footprint is not None:
+            nside = 256
+            ra, dec = hp.pix2ang(nside, np.arange(hp.nside2npix(nside)), lonlat=True)
+            inside = footprint.contains_lonlat(ra * u.deg, dec * u.deg).astype(float)
+            ax.contour_hpx(inside, levels=[0.5], colors="tab:blue", linewidths=1.5)
+            ax.plot([], [], color="tab:blue", linewidth=1.5, label="footprint")
             has_legend = True
 
         for marker in markers or []:

@@ -116,23 +116,40 @@ def query_latest_gwtc_dataset(query: str | list[str] | None = None, max_attempts
                 all_datasets = datasets.find_datasets(type="event")
                 gw_datasets = [gw for gw in all_datasets if gw.startswith(query)]
             else:
-                all_datasets = datasets.query_events(select=query)
+                all_datasets = datasets.query_events(select=[query])
                 gw_datasets = [gw for gw in all_datasets if gw.startswith("GW")]
 
             return _keep_latest_versions(gw_datasets)
         except Exception as e :
-            print(f"Error while querying (attempt {attempt}/{max_attempts})")
+            print(f"Error while querying (attempt {attempt}/{max_attempts}): {e}")
+            error = e
+    raise RuntimeError(f"GWOSC query {query!r} failed after {max_attempts} attempts") from error
 
 
 def query_gwtc_events(
     query: str | list[str] | None = None, client=None, classification: bool = True
 ) -> list[GWEvent]:
-    """Query GWTC and return fully built GWTCEvent objects, deduplicated by superevent_id."""
+    """Query GWTC and return fully built GWTCEvent objects, deduplicated by superevent_id.
+
+    Parameters
+    ----------
+    query : str, list of str or None
+        A list of event names (``["GW170817", "GW190521"]``); a name or the start of names (``"GW1908"``);
+        a GWOSC selection (``"network-matched-filter-snr >= 10"``, operators ``>=`` or ``<=``, or a list of them);
+        None for every GWTC event.
+
+    Returns
+    -------
+    list of GWTCEvent
+    """
     from .models_gw import GWTCEvent
 
-    # names = query_latest_gwtc_dataset(query)
+    if isinstance(query, list) and all(q.startswith("GW") for q in query):
+        names = query
+    else:
+        names = query_latest_gwtc_dataset(query)
     print("DEBUG : trying to instantiate a GWTCEvent")
-    events = GWTCEvent(query, client=client, classification=classification)
+    events = GWTCEvent(names, client=client, classification=classification)
     print("DEBUG : GWTCEvent instantiated")
 
     # Deduplicate by superevent_id, keeping the one with the most GWOSC data
